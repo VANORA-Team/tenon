@@ -70,7 +70,12 @@ impl Disposer {
     ///
     /// Errors and panics inside individual hooks are caught and isolated into [`DisposeReport`]
     /// so a failing cleanup step never aborts remaining hooks or panics the kernel.
-    pub async fn dispose(mut self) -> DisposeReport {
+    ///
+    /// The disposer borrows instead of consuming itself so disposal can be
+    /// cancelled safely: hooks that had not started stay registered for a
+    /// later disposal to run. The one hook that was mid-flight when the
+    /// cancellation happened is lost, like any future dropped mid-poll.
+    pub async fn dispose(&mut self) -> DisposeReport {
         let mut errors = Vec::new();
         while let Some(hook) = self.hooks.pop() {
             match catch_unwind(AssertUnwindSafe(hook)) {
@@ -371,7 +376,7 @@ mod tests {
             t4.lock().unwrap().push("fourth-registered");
         });
 
-        let committed = scope.commit().await.expect("commit should succeed");
+        let mut committed = scope.commit().await.expect("commit should succeed");
         let report = committed.disposer.dispose().await;
 
         assert_eq!(

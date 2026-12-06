@@ -179,6 +179,44 @@ struct ActiveInstance<S: HostSpec> {
     disposer: Disposer,
 }
 
+/// Holds a suspending unit's active handle until its disposal finishes. If
+/// the suspension future is cancelled first, [`Drop`] puts the handle back
+/// into its record with the unit's previous state, so the unit keeps a live
+/// disposer - including every hook the cancelled disposal never ran - and a
+/// later suspension can finish the job.
+struct SuspendGuard<'a, S: HostSpec> {
+    state: &'a mut KernelState<S>,
+    id: PluginId,
+    active: Option<ActiveInstance<S>>,
+    previous_state: UnitState,
+}
+
+impl<S: HostSpec> SuspendGuard<'_, S> {
+    async fn dispose_active(&mut self) -> InstanceId {
+        let active = self
+            .active
+            .as_mut()
+            .expect("the handle is held until the disposal finishes");
+        let instance = active.instance.clone();
+        let _ = active.disposer.dispose().await;
+        // Disposal finished: the guard's drop must not restore the handle.
+        self.active = None;
+        instance
+    }
+}
+
+impl<S: HostSpec> Drop for SuspendGuard<'_, S> {
+    fn drop(&mut self) {
+        let Some(active) = self.active.take() else {
+            return;
+        };
+        if let Some(record) = self.state.units.get_mut(&self.id) {
+            record.active = Some(active);
+            record.state = self.previous_state.clone();
+        }
+    }
+}
+
 struct UnitRecord<S: HostSpec> {
     descriptor: Arc<UnitDescriptor>,
     driver: Arc<dyn PluginDriver<S>>,
@@ -1131,16 +1169,26 @@ impl<S: HostSpec> Kernel<S> {
 
         let mut suspended = Vec::new();
         for id in order {
-            let disposer_and_instance = state.units.get_mut(&id).and_then(|record| {
+            let Some((active, previous_state)) = state.units.get_mut(&id).and_then(|record| {
                 let active = record.active.take()?;
-                record.state = UnitState::Suspending;
-                Some((active.instance, active.disposer))
-            });
+                let previous_state = std::mem::replace(&mut record.state, UnitState::Suspending);
+                Some((active, previous_state))
+            }) else {
+                continue;
+            };
 
-            if let Some((instance, disposer)) = disposer_and_instance {
-                let _ = disposer.dispose().await;
-                suspended.push(instance);
-            }
+            // A cancelled suspension would otherwise drop the taken handle:
+            // the unit would sit in `Suspending` forever with nothing left
+            // able to dispose it. The guard returns the handle - with the
+            // hooks a cancelled disposal never ran - until the disposal has
+            // actually finished.
+            let mut guard = SuspendGuard {
+                state,
+                id: id.clone(),
+                active: Some(active),
+                previous_state,
+            };
+            suspended.push(guard.dispose_active().await);
         }
 
         suspended

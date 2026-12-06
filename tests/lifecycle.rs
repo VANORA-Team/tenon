@@ -1125,3 +1125,77 @@ async fn omitted_declared_service_and_failed_volatile_update_and_subtree_reload(
     let decoded: tenon::UnitStatus = serde_json::from_str(&encoded).unwrap();
     assert_eq!(&decoded, status_b);
 }
+
+/// A driver whose first dispose hook stays pending, so a suspension can be
+/// cancelled in the middle of disposal.
+struct PendingFirstDisposeDriver {
+    hook_delay: Duration,
+}
+
+impl PluginDriver<TestSpec> for PendingFirstDisposeDriver {
+    fn activate<'a>(
+        &'a self,
+        scope: &'a mut Scope<TestSpec>,
+        _config: &'a Value,
+        host: &'a TestHostContext,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        let delay = self.hook_delay;
+        Box::pin(async move {
+            // Registered first, so LIFO disposal runs it last: cancelling
+            // before it starts must preserve it for the retry.
+            let tail_host = host.clone();
+            scope.on_dispose(move || async move {
+                tail_host.record("dispose:tail");
+            });
+            // Registered last, so LIFO disposal runs it first: a suspension
+            // cancelled while it is pending loses it - a hook that is
+            // mid-flight cannot be un-awaited - but every hook behind it
+            // stays registered.
+            let slow_host = host.clone();
+            scope.on_dispose(move || async move {
+                tokio::time::sleep(delay).await;
+                slow_host.record("dispose:slow");
+            });
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_suspension_returns_the_handle_and_resumes_disposal() {
+    let ctx = TestHostContext::default();
+    let kernel = Kernel::<TestSpec>::new(ctx.clone());
+
+    let desc = UnitDescriptor::new("pending", "0.1.0");
+    let driver = Arc::new(PendingFirstDisposeDriver {
+        hook_delay: Duration::from_millis(400),
+    });
+    kernel
+        .register(desc, driver, json!({}), true)
+        .await
+        .unwrap();
+    assert!(kernel.snapshot().is_active(&"pending".into()));
+
+    // Cancel the suspension while the first hook is still pending.
+    let cancelled =
+        tokio::time::timeout(Duration::from_millis(50), kernel.disable(&"pending".into())).await;
+    assert!(
+        cancelled.is_err(),
+        "the slow hook holds the suspension open"
+    );
+
+    // The unit keeps its handle and state; the mid-flight hook is lost and
+    // the queued one is preserved.
+    let snap = kernel.snapshot();
+    assert!(
+        snap.is_active(&"pending".into()),
+        "a cancelled suspension restores the active unit"
+    );
+    assert_eq!(ctx.take_events(), Vec::<String>::new());
+
+    // A later suspension runs the preserved hook.
+    kernel.disable(&"pending".into()).await.unwrap();
+    let snap = kernel.snapshot();
+    assert!(!snap.is_active(&"pending".into()));
+    assert_eq!(ctx.take_events(), vec!["dispose:tail"]);
+}
