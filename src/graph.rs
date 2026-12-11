@@ -240,8 +240,3 @@ fn dfs_find_cycle(
     state[u] = VisitState::Visited;
     None
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}
