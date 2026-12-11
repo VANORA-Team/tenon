@@ -392,5 +392,4 @@ mod tests {
         assert!(report.errors[0].contains("boom during cleanup"));
         assert_eq!(report.errors[1], "minor cleanup warning");
     }
-
 }

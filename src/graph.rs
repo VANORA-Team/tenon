@@ -244,5 +244,4 @@ fn dfs_find_cycle(
 #[cfg(test)]
 mod tests {
     use super::*;
-
 }
