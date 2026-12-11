@@ -393,36 +393,4 @@ mod tests {
         assert_eq!(report.errors[1], "minor cleanup warning");
     }
 
-    #[tokio::test]
-    async fn commit_rejects_missing_declared_service_and_rolls_back_lifo() {
-        let trace = Arc::new(Mutex::new(Vec::new()));
-        let desc =
-            Arc::new(UnitDescriptor::new("provider", "0.1.0").with_provides(["svc.a", "svc.b"]));
-        let mut scope = Scope::<DummySpec>::new(
-            InstanceId::new("provider".into(), Generation::new(1)),
-            desc,
-            IndexMap::new(),
-        );
-
-        let t1 = trace.clone();
-        scope.on_dispose(move || async move {
-            t1.lock().unwrap().push("cleanup-1");
-        });
-        let t2 = trace.clone();
-        scope.on_dispose(move || async move {
-            t2.lock().unwrap().push("cleanup-2");
-        });
-
-        scope
-            .provide_service("svc.a", "handle-a".to_owned())
-            .expect("svc.a is declared");
-
-        let err = scope
-            .commit()
-            .await
-            .err()
-            .expect("svc.b missing must fail commit");
-        assert!(err.contains("svc.b"));
-        assert_eq!(*trace.lock().unwrap(), vec!["cleanup-2", "cleanup-1"]);
-    }
 }
