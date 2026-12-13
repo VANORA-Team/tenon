@@ -1,0 +1,8 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Cargo build output"
+paths = [
+  '''^target/''',
+]

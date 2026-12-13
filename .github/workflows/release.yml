@@ -1,0 +1,110 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (defaults to v<version> from Cargo.toml)
+        type: string
+        default: ''
+      prerelease:
+        description: Mark the release as a pre-release
+        type: boolean
+        default: false
+      draft:
+        description: Create the release as a draft
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Verify the release version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      commit: ${{ steps.version.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify the release tag
+        id: version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          tag="v$version"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] ||
+             [[ -n "$INPUT_TAG" && "$INPUT_TAG" != "$tag" ]] ||
+             [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "::error::The release tag must match v<version> from Cargo.toml."
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  check:
+    name: Check
+    needs: prepare
+    uses: ./.github/workflows/check.yml
+
+  test:
+    name: Test
+    needs: check
+    uses: ./.github/workflows/test.yml
+
+  build:
+    name: Build
+    needs: check
+    uses: ./.github/workflows/build.yml
+
+  release:
+    name: Publish the GitHub release
+    needs: [prepare, test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: release-${{ needs.prepare.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists."
+            exit 1
+          fi
+          flags=()
+          # Resolve annotated tags to their commit immediately before publishing.
+          existing=$(git -c credential.helper='!gh auth git-credential' ls-remote --tags \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/tags/$TAG" "refs/tags/$TAG^{}" \
+            | tail -n1 | cut -f1)
+          if [[ -n "$existing" ]]; then
+            if [[ "$existing" != "$COMMIT" ]]; then
+              echo "::error::Tag $TAG points to $existing instead of $COMMIT."
+              exit 1
+            fi
+            flags+=(--verify-tag)
+          elif [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            echo "::error::The release tag was deleted during this run."
+            exit 1
+          fi
+          if [[ "$PRERELEASE" == true || "$TAG" == *-* ]]; then flags+=(--prerelease); fi
+          if [[ "$DRAFT" == true ]]; then flags+=(--draft); fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" \
+            --title "$TAG" --generate-notes "${flags[@]}"
